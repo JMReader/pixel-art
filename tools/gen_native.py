@@ -7,14 +7,21 @@ DOM directas: no hay clicks ni locators → no existe "element detached",
 "disabled" ni "not stable".
 
   - prompt: paste sintético (un solo mensaje, \\n incluidos)
-  - adjunto: File→DataTransfer→ClipboardEvent('paste') (sin tocar el botón "+")
+  - adjunto: 4 vías hasta confirmar chip de subida — paste sintético, drop,
+    input[type=file] oculto, portapapeles real + Cmd+V. Si ninguna pega,
+    aborta ANTES de enviar (no genera sin referencia) + screenshot debug.
   - enviar: Enter real (trusted) sobre el composer enfocado
   - imagen: Set baseline de srcs + fetch(src)→base64 (sin botón Download)
   - anti-falso-positivo: md5 contra raws viejos; si es idéntico, sigue esperando
+  - --same-chat: guarda la URL del chat en ~/.pixel-art/chats.json y la
+    retoma en corridas futuras → iterá "keep this, fix that" en el MISMO
+    chat (consistencia mucho mayor que describir de nuevo).
 
 Uso:
   gen_native.py --provider chatgpt --prompt "..." --out raw.png
   gen_native.py --provider chatgpt --prompt-file p.txt --image ref.png --out raw.png
+  gen_native.py --provider chatgpt --prompt-file p2.txt --image ref.png \
+      --same-chat --out raw2.png
 """
 import argparse, base64, hashlib, json, sys, time
 from pathlib import Path
@@ -22,6 +29,7 @@ from playwright.sync_api import sync_playwright
 
 PROFILE = Path.home() / ".pixel-art" / "browser-profile"
 CONFIG = Path.home() / ".pixel-art" / "config.json"
+CHATS = Path.home() / ".pixel-art" / "chats.json"
 
 PROVIDERS = {
     "chatgpt": {"url": "https://chatgpt.com/"},
@@ -57,21 +65,44 @@ SET_PROMPT_JS = """(text) => {
 }""" % COMPOSER_JS
 
 # adjunta una imagen como File pegada al composer (sin el botón "+")
-ATTACH_JS = """(b64) => {
+ATTACH_JS = """(payload) => {
   const el = %s;
   if (!el) return 'no-composer';
-  const bytes = Uint8Array.from(atob(b64), c => c.charCodeAt(0));
-  const file = new File([bytes], 'reference.png', {type: 'image/png'});
+  const bytes = Uint8Array.from(atob(payload.b64), c => c.charCodeAt(0));
+  const file = new File([bytes], payload.name || 'reference.png',
+                        {type: payload.type || 'image/png'});
   const dt = new DataTransfer();
   dt.items.add(file);
   el.dispatchEvent(new ClipboardEvent('paste', {clipboardData: dt, bubbles: true, cancelable: true}));
   return 'ok';
 }""" % COMPOSER_JS
 
+# vía 2: drop sintético sobre el composer (los dropzones suelen aceptarlo
+# aunque el paste sintético sea ignorado)
+DROP_JS = """(payload) => {
+  const el = %s || document.body;
+  const bytes = Uint8Array.from(atob(payload.b64), c => c.charCodeAt(0));
+  const file = new File([bytes], payload.name, {type: payload.type});
+  const dt = new DataTransfer();
+  dt.items.add(file);
+  for (const t of ['dragover', 'drop'])
+    el.dispatchEvent(new DragEvent(t, {dataTransfer: dt, bubbles: true, cancelable: true}));
+  return 'ok';
+}""" % COMPOSER_JS
+
+# vía 4: escribir la imagen al portapapeles real (ClipboardItem) → Cmd+V
+CLIP_WRITE_JS = """async (payload) => {
+  const bytes = Uint8Array.from(atob(payload.b64), c => c.charCodeAt(0));
+  const blob = new Blob([bytes], {type: payload.type});
+  await navigator.clipboard.write([new ClipboardItem({[payload.type]: blob})]);
+  return 'ok';
+}"""
+
 # ¿hay un adjunto subido/subiéndose en el composer?
 HAS_ATTACH_JS = """() => {
   const sel = ['[data-testid*="attachment"]', '[class*="attachment"]',
-               'form img', '#prompt-textarea ~ div img'].join(',');
+               '[class*="upload"]', 'form img', '#prompt-textarea ~ div img',
+               '[data-testid*="composer"] img'].join(',');
   if (document.querySelector(sel)) return true;
   return [...document.images].some(i => (i.src || '').startsWith('blob:'));
 }"""
@@ -119,6 +150,69 @@ FETCH_B64_JS = """async (src) => {
 def sh(p): return hashlib.md5(Path(p).read_bytes()).hexdigest()
 
 
+def confirm_attach(page, secs):
+    for _ in range(secs):
+        time.sleep(1)
+        try:
+            if page.evaluate(HAS_ATTACH_JS):
+                return True
+        except Exception:
+            pass
+    return False
+
+
+def attach_image(page, img):
+    """4 vías para que la referencia llegue de verdad. Devuelve True si el
+    chip/thumb de adjunto apareció en el composer."""
+    b64 = base64.b64encode(Path(img).read_bytes()).decode()
+    mime = ("image/jpeg" if str(img).lower().endswith((".jpg", ".jpeg"))
+            else "image/png")
+    payload = {"b64": b64, "name": Path(img).name, "type": mime}
+    try:
+        page.evaluate(ATTACH_JS, payload)
+        if confirm_attach(page, 10):
+            return "paste"
+    except Exception:
+        pass
+    try:
+        page.evaluate(DROP_JS, payload)
+        if confirm_attach(page, 10):
+            return "drop"
+    except Exception:
+        pass
+    try:
+        inp = page.query_selector("input[type='file']")
+        if inp:
+            inp.set_input_files(str(img))
+            if confirm_attach(page, 10):
+                return "file-input"
+    except Exception:
+        pass
+    try:
+        page.evaluate(CLIP_WRITE_JS, payload)
+        page.evaluate("() => { const el = %s; el && el.focus(); }" % COMPOSER_JS)
+        page.keyboard.press("Meta+V")
+        if confirm_attach(page, 12):
+            return "clipboard+paste"
+    except Exception:
+        pass
+    return None
+
+
+def save_chat(provider, url):
+    if not url or url == PROVIDERS[provider]["url"]:
+        return
+    try:
+        data = json.loads(CHATS.read_text()) if CHATS.exists() else {}
+    except Exception:
+        data = {}
+    data[provider] = url
+    try:
+        CHATS.write_text(json.dumps(data, indent=2))
+    except Exception:
+        pass
+
+
 def main():
     a = argparse.ArgumentParser()
     a.add_argument("--provider", choices=list(PROVIDERS), default="chatgpt")
@@ -126,6 +220,8 @@ def main():
     a.add_argument("--image", action="append", default=[])
     a.add_argument("--out", required=True)
     a.add_argument("--timeout", type=int, default=420)
+    a.add_argument("--same-chat", action="store_true",
+                   help="retoma el último chat del provider y guarda el actual")
     a.add_argument("--grab", action="store_true",
                    help="no envía prompt; solo agarra la última imagen grande del chat")
     a = a.parse_args()
@@ -157,11 +253,25 @@ def main():
         except Exception as e:
             sys.exit(f"no se pudo abrir Chrome: {e}")
         page = ctx.pages[0] if ctx.pages else ctx.new_page()
-
-        print(f"[{a.provider}] abriendo {PROVIDERS[a.provider]['url']}")
         try:
-            page.goto(PROVIDERS[a.provider]["url"], wait_until="domcontentloaded",
-                      timeout=90000)
+            ctx.grant_permissions(["clipboard-read", "clipboard-write"],
+                                  origin="https://chatgpt.com")
+        except Exception:
+            pass
+
+        url = PROVIDERS[a.provider]["url"]
+        if a.same_chat:
+            try:
+                saved = json.loads(CHATS.read_text()).get(a.provider)
+                if saved:
+                    url = saved
+                    print(f"[{a.provider}] retomando chat previo")
+            except Exception:
+                pass
+
+        print(f"[{a.provider}] abriendo {url}")
+        try:
+            page.goto(url, wait_until="domcontentloaded", timeout=90000)
         except Exception:
             pass
         # esperar composer presente (state=attached tolera re-mounts)
@@ -208,19 +318,20 @@ def main():
             else:
                 print("prompt escrito")
 
-            # 2) adjuntos vía paste de File (sin botón "+")
+            # 2) adjuntos: 4 vías hasta confirmar; si ninguna pega se aborta
+            #    ANTES de enviar (generar sin la ref es generación perdida)
             for img in a.image:
-                try:
-                    b64 = base64.b64encode(Path(img).read_bytes()).decode()
-                    page.evaluate(ATTACH_JS, b64)
-                    ok = False
-                    for _ in range(8):
-                        time.sleep(1)
-                        if page.evaluate(HAS_ATTACH_JS):
-                            ok = True; break
-                    print(f"adjuntado {img}" if ok else f"aviso: adjunto sin confirmar {img}")
-                except Exception as e:
-                    print(f"aviso: no pude adjuntar {img}: {e}")
+                via = attach_image(page, img)
+                if via:
+                    print(f"adjuntado {img} (vía {via})")
+                else:
+                    try:
+                        page.screenshot(path="/tmp/gen_native_attach_fail.png")
+                        print("debug: screenshot en /tmp/gen_native_attach_fail.png")
+                    except Exception:
+                        pass
+                    sys.exit(f"ERROR: no se pudo adjuntar {img} por ninguna vía; "
+                             "no se envió el prompt (la ref es obligatoria)")
 
             # 3) enviar: click JS al botón; fallback Enter real (trusted)
             time.sleep(1)
@@ -276,6 +387,7 @@ def main():
             Path(a.out).parent.mkdir(parents=True, exist_ok=True)
             Path(a.out).write_bytes(png)
             print(f"imagen guardada en {a.out} ({len(png)//1024} KB)")
+            save_chat(a.provider, page.url)
             ctx.close()
             return
         ctx.close()

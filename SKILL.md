@@ -97,6 +97,11 @@ python3 .devin/skills/pixel-art/tools/gen_openai.py --prompt "..." \
 # Argentinian connect (Gemini web / ChatGPT web con tu sesión)
 python3 .devin/skills/pixel-art/tools/gen_native.py --provider chatgpt \
     --prompt-file prompt.txt --image ref.png --out assets/pixel-art/héroe/raw/sheet.png
+# --same-chat: retoma el último chat del provider (URLs en
+# ~/.pixel-art/chats.json) — usarlo SIEMPRE al iterar un mismo sujeto:
+# "keep this, fix that" conserva identidad/paleta sin re-describir.
+# El adjunto se prueba por 4 vías (paste→drop→input file→Cmd+V real) y
+# aborta si no se confirma: nunca genera sin la referencia.
 # gen_native.py = Playwright solo lanza tu Chrome logueado; TODA la
 # interacción es page.evaluate (paste del prompt + adjunto File por
 # DataTransfer + send por JS + imagen por fetch→base64). Nada de clicks/
