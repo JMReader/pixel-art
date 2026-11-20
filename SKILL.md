@@ -169,25 +169,35 @@ nítido, silueta consistente, alpha limpio. Iterar `--size`, `--colors`,
 - Única excepción aceptable: efecto ornamental tipo "estatua voxel"
   como curiosidad, nunca como personaje jugable.
 
-Si el pedido es un prop/objeto top-down que gira (auto, caja, edificio):
+Si el pedido es un prop/objeto que gira 360° (auto, zapatilla, caja, edificio):
 
-1. Generar el sheet 2×2 de 4 vistas ortográficas (template en prompts.md §3).
-   Pedir **siluetas dominantes**: extremidades pegadas al cuerpo, baselines
-   alineadas — los brazos abiertos ensanchan la huella y ensucian el carve.
-2. Inspeccionar: top view = la más alta, side = la más ancha mirando a la
-   izquierda, front/back en orden. Regenerar si alguna vista salió en
-   perspectiva o tres cuartos.
-3. `python3 tools/views_to_slices.py vistas.png slices.png --shade 0.25`
-   - El auto-detect asume coches (top=más alto, side=más ancho). Para
-     personajes u otras formas pasar `--order "top,side,front,back"` con las
-     posiciones en orden de lectura (ej `"3,2,0,1"`).
-   - Si el resultado sale con bandas/gaps por vistas inconsistentes:
-     `--fill` (dilata las máscaras 1px antes de intersectar).
-4. Usar `SpriteStack` del runtime (abajo). Números del artículo: spacing 1px,
-   squash 0.75, `turn = atan2(vy,vx) - PI/2`, ordenar por punto de suelo.
-5. Si quedan residuos magenta/violáceos del chroma key, limpiarlos por rango
-   de color sobre el slices.png final (el blend magenta+outline cuantiza a
-   púrpura oscuro tipo (123,13,101)).
+1. **Un solo comando end-to-end (`tools/photo_to_stack.py`)**:
+   ```bash
+   python3 .devin/skills/pixel-art/tools/photo_to_stack.py \
+       --image ref.jpg --desc "high-top sneaker green black white" \
+       --size 52 --out-dir assets/pixel-art/zapa
+   ```
+   Genera el sheet 2×2 ortográfico (`turnaround.png`), hace chroma-key + despill
+   de magenta (`--key auto`), baja las vistas a resolución pixel-art nativa
+   (`--size 52`, autos `--size 43` → **14-35 slices** limpios, pelando el
+   outline grueso de IA antes del carve para que nunca quede negro moteado
+   adentro), y escribe `slices.png` + `meta.json`.
+2. **Manual paso a paso** (si ya tenés `vistas.png`):
+   ```bash
+   python3 tools/views_to_slices.py vistas.png slices.png \
+       --key auto --size 52 --shade 0.22 --top-nose down --fill --meta meta.json
+   ```
+   - El auto-detect asume `top` = más alta, `side` = más ancha mirando a la
+     izquierda, `front` y `back` en orden. Pasar `--order "top,side,front,back"`
+     si cambia el orden.
+3. **Render pixel-perfect (`SpriteStack` en `assets/pixel-sprite.js`)**:
+   - Rasteriza en un buffer low-res propio (`spacing = 1` px de arte por slice,
+     `squash = 0.72-0.75`, inverse-mapped nearest = **cero huecos entre capas y
+     cero pinholes**) y aplica **outline exterior 1px** sobre la silueta ya
+     apilada (`outline: '#121218'`).
+   - En Canvas 2D: `stack.draw(ctx, x, y, { turn })`.
+   - En Three.js / WebGPU: `stack.renderCanvas(turn)` alimenta una
+     `THREE.CanvasTexture` con `NearestFilter` (1 draw call por objeto).
 
 ## 7. Integrar en HTML
 

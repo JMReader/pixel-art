@@ -115,7 +115,10 @@ LOGIN_JS = """() => {
 
 # snapshot de srcs actuales + click al botón send por JS
 SEND_JS = """() => {
-  window.__before = new Set([...document.images].map(i => i.src));
+  window.__before = new Set([...document.images].map(i => i.src).filter(Boolean));
+  window.__assistantCountBefore = document.querySelectorAll(
+    '[data-message-author-role="assistant"], model-response, .model-response-text'
+  ).length;
   const el = %s;
   if (el) el.focus();
   const btn = [...document.querySelectorAll('button')].find(b =>
@@ -125,14 +128,34 @@ SEND_JS = """() => {
   return 'no-btn';
 }""" % COMPOSER_JS
 
-# estado de la generación: ¿sigue generando? ¿hay imgs nuevas grandes?
-POLL_JS = """() => {
-  const stop = [...document.querySelectorAll('button')].some(b =>
-    /stop|detener/i.test(b.getAttribute('aria-label') || b.innerText || ''));
-  const imgs = [...document.images]
-    .filter(i => i.naturalWidth >= 300 && i.src && !(window.__before || new Set()).has(i.src))
+# estado de la generación: ¿sigue generando? ¿hay imgs nuevas grandes del assistant?
+POLL_JS = """(grabMode) => {
+  const stop = [...document.querySelectorAll('button')].some(b => {
+    if (!b.offsetParent) return false;
+    if ((b.dataset.testid || '') === 'stop-button') return true;
+    const lbl = (b.getAttribute('aria-label') || b.innerText || '').trim();
+    return /^(stop( generating| streaming)?|detener( generaci[oó]n)?)$/i.test(lbl);
+  });
+  const before = window.__before || new Set();
+  // buscar primero dentro de mensajes del assistant (nunca confundir con la ref subida)
+  const assistantBoxes = [...document.querySelectorAll(
+    '[data-message-author-role="assistant"], model-response, .model-response-text'
+  )];
+  let pool = [];
+  if (assistantBoxes.length) {
+    const boxes = grabMode ? assistantBoxes : assistantBoxes.slice(window.__assistantCountBefore || 0);
+    for (const box of boxes) pool.push(...box.querySelectorAll('img'));
+  } else {
+    pool = [...document.images].filter(
+      i => !i.closest('[data-message-author-role="user"], form')
+    );
+  }
+  const imgs = pool
+    .filter(i => i.complete && i.naturalWidth >= 256 && i.naturalHeight >= 256
+              && i.src && !/avatar|profile|favicon|icon/i.test(i.src)
+              && (grabMode || !before.has(i.src)))
     .map(i => i.src);
-  return {generating: stop, candidates: imgs};
+  return {generating: stop, candidates: imgs, url: location.href};
 }"""
 
 FETCH_B64_JS = """async (src) => {
@@ -230,8 +253,11 @@ def main():
     if not a.grab and not prompt.strip():
         sys.exit("falta --prompt o --prompt-file")
 
-    # hashes de imágenes previas para detectar re-descargas
+    # hashes de imágenes previas + referencias adjuntas para nunca bajarlas por error
     known = set()
+    for ref_img in a.image:
+        try: known.add(sh(ref_img))
+        except Exception: pass
     rawdir = Path(a.out).parent
     for f in rawdir.glob("*.png"):
         if f.name != Path(a.out).name:
@@ -260,12 +286,12 @@ def main():
             pass
 
         url = PROVIDERS[a.provider]["url"]
-        if a.same_chat:
+        if a.same_chat or a.grab:
             try:
                 saved = json.loads(CHATS.read_text()).get(a.provider)
                 if saved:
                     url = saved
-                    print(f"[{a.provider}] retomando chat previo")
+                    print(f"[{a.provider}] retomando chat previo: {url}")
             except Exception:
                 pass
 
@@ -354,9 +380,13 @@ def main():
             if not a.grab and now - send_time < 10:
                 time.sleep(2.5); continue
             try:
-                st = page.evaluate(POLL_JS)
+                st = page.evaluate(POLL_JS, bool(a.grab))
             except Exception:
                 time.sleep(2.5); continue
+            # apenas ChatGPT/Gemini asigna URL de conversación (/c/... o /app/...), guardarla
+            cur_url = st.get("url") or page.url
+            if cur_url and cur_url != PROVIDERS[a.provider]["url"]:
+                save_chat(a.provider, cur_url)
             if st.get("generating"):
                 stable = {}; time.sleep(2.5); continue
             cands = st.get("candidates") or []
@@ -368,16 +398,25 @@ def main():
             else:
                 stable = {key: 1}
             last = key
-            if stable[key] < 2:  # ~5s estable
+            if not a.grab and stable[key] < 2:  # ~5s estable
                 time.sleep(2.5); continue
             # candidata estable: extraer la última (más reciente del chat)
             src = cands[-1]
-            try:
-                b64 = page.evaluate(FETCH_B64_JS, src)
-            except Exception as e:
-                print(f"aviso: fetch falló ({e}); reintento")
-                time.sleep(3); continue
-            png = base64.b64decode(b64)
+            png = None
+            if src.startswith(("http://", "https://")):
+                try:
+                    resp = ctx.request.get(src, timeout=30000)
+                    if resp.ok:
+                        png = resp.body()
+                except Exception:
+                    png = None
+            if not png:
+                try:
+                    b64 = page.evaluate(FETCH_B64_JS, src)
+                    png = base64.b64decode(b64)
+                except Exception as e:
+                    print(f"aviso: descarga falló ({e}); reintento")
+                    time.sleep(3); continue
             h = hashlib.md5(png).hexdigest()
             if h in known:
                 print("era una imagen vieja remontada; la excluyo y sigo")

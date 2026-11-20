@@ -26,6 +26,10 @@ Sprites reales generados por el pipeline:
 |---|---|
 | ![](docs/img/pano-valle.png) | ![](docs/img/zorro-sheet.png) |
 
+Sprite stacking pseudo-3D desde una foto (`photo_to_stack.py` → 33 slices de 20×52 px girando en 360°):
+
+![](docs/img/j1-stack-angles.png)
+
 ## Instalación
 
 Copiar esta carpeta como skill:
@@ -55,12 +59,15 @@ extraída con fetch→base64). `gen_browser.py` queda como fallback legacy.
 ## Pipeline típico
 
 ```bash
-# 1. Generar (browser o API)
-python tools/gen_native.py --prompt-file prompt.txt --image ref.png --out raw.png
-# 2. Limpiar → sheet + frames + manifest
-python tools/pixelize.py raw.png out/ --w 32 --h 32 --grid
-# 3. Animar en HTML con assets/pixel-sprite.js (PixelSprite)
-# 4. Pseudo-3D: generar turnaround 4 vistas → views_to_slices.py → SpriteStack
+# A) Personaje / sprite 2D animable:
+python3 tools/gen_native.py --prompt-file prompt.txt --image ref.png --out raw.png
+python3 tools/pixelize.py raw.png out/ --cols 4 --rows 2 --size 32
+# → animar en HTML con assets/pixel-sprite.js (PixelSprite)
+
+# B) Objeto / zapatilla / vehículo pseudo-3D (foto o prompt → 360° sprite stack):
+python3 tools/photo_to_stack.py --image foto.jpg \
+  --desc "high-top sneaker green black white" --size 52 --out-dir out/zapa
+# → turnaround.png + slices.png + meta.json listos para SpriteStack (Canvas 2D o Three.js/WebGPU)
 ```
 
 ## Regla de oro

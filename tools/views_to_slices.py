@@ -15,9 +15,51 @@ Fuente: https://www.spritecook.ai/blog/sprite-stacking-pixel-art (código probad
 por los autores en Python + Godot). Requiere Pillow y numpy.
 """
 import argparse
+import json
+from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
+
+
+def key_background(im, key="auto", thresh=60):
+    """Si la hoja viene opaca de IA (#FF00FF, #00FF00 o fondo liso), transparenta
+    el fondo por flood-fill desde las 4 esquinas y limpia el halo magenta/verde."""
+    arr = np.array(im.convert("RGBA"))
+    if key == "none":
+        return arr
+    h, w = arr.shape[:2]
+    seeds = [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)]
+    if key == "auto" and all(arr[y, x, 3] == 0 for x, y in seeds):
+        return arr  # ya viene con alpha limpio
+    if key == "auto":
+        opaque = [arr[y, x, :3] for x, y in seeds if arr[y, x, 3] > 0]
+        if not opaque:
+            return arr
+        ref = np.median(np.array(opaque), axis=0)
+    else:
+        s = key.lstrip("#")
+        ref = np.array([int(s[i:i + 2], 16) for i in (0, 2, 4)], float)
+    work = Image.fromarray(arr[..., :3]).copy()
+    orig = np.array(work)
+    sentinel = tuple(int(255 - int(v)) for v in ref)
+    for cx, cy in seeds:
+        if np.abs(orig[cy, cx].astype(float) - ref).max() <= thresh * 1.5:
+            try:
+                ImageDraw.floodfill(work, (cx, cy), sentinel, thresh=thresh)
+            except Exception:
+                pass
+    bg = np.any(np.array(work) != orig, axis=2)
+    # despill de halo magenta (#FF00FF) o verde puro (#00FF00) pegado al fondo
+    r, g, b = arr[..., 0].astype(int), arr[..., 1].astype(int), arr[..., 2].astype(int)
+    if ref[0] > 180 and ref[2] > 180 and ref[1] < 90:
+        fringe = (r > 105) & (b > 105) & (r - g > 42) & (b - g > 42)
+        bg = bg | fringe
+    elif ref[1] > 180 and ref[0] < 90 and ref[2] < 90:
+        fringe = (g > 115) & (g - r > 45) & (g - b > 45)
+        bg = bg | fringe
+    arr[bg, 3] = 0
+    return arr
 
 
 def find_views(sheet, order=None):
@@ -108,18 +150,19 @@ def edge_colour(view, row, i):
     return None if len(xs) == 0 else view[row, min(max(i, xs[0]), xs[-1]), :3]
 
 
-def carve(top, side, front, back, shade=0.0, fill=False):
+def carve(top, side, front, back, shade=0.0, fill=False, wall_depth=2, side_right=None):
     """top: (L, W). side: (H, L), column = y. front, back: (H, W). Row 0 of a side view is the top of the object.
     shade: how much darker the sides are than the tops, most at the ground (0 = no shading).
     Returns slices [z, y, x, rgba], z = 0 on the ground."""
     L, W = top.shape[:2]
     H = side.shape[0]
+    sr = side if side_right is None else side_right
     occ = np.zeros((H, L, W), bool)
     for z in range(H):
         r = H - 1 - z
-        along = side[r, :, 3] > 0                                    # over y
+        along = (side[r, :, 3] > 0) | (sr[r, :, 3] > 0)              # over y
         across = (front[r, :, 3] > 0) | (back[r, :, 3] > 0)          # over x
-        if fill:                                                     # vistas inconsistentes (personajes):
+        if fill:                                                     # vistas inconsistentes:
             along = along | np.roll(along, 1) | np.roll(along, -1)   # dilatar para rellenar bandas
             across = across | np.roll(across, 1) | np.roll(across, -1)
         occ[z] = (top[..., 3] > 0) & along[:, None] & across[None, :]
@@ -145,15 +188,15 @@ def carve(top, side, front, back, shade=0.0, fill=False):
         for y, x in zip(*np.nonzero(o)):
             if not above[y, x]:
                 c = top[y, x, :3]                                    # seen from above
-            elif depth[y, x] > 2:                                    # under a higher part: carry its colour down,
+            elif depth[y, x] > wall_depth:                           # under a higher part: carry its colour down,
                 c = vol[z + 1, y, x, :3]                             # it shows as the face below that part's edge
             else:
                 f = face[y, x]
-                c = (edge_colour(side, r, y) if f < 2 else edge_colour(back, r, x) if f == 2
-                     else edge_colour(front, r, x))
+                c = (edge_colour(side, r, y) if f == 0 else edge_colour(sr, r, y) if f == 1
+                     else edge_colour(back, r, x) if f == 2 else edge_colour(front, r, x))
                 if c is None:
                     c = top[y, x, :3]
-            if above[y, x] and depth[y, x] <= 2 and shade:           # a side face: darker, more so near the ground
+            if above[y, x] and depth[y, x] <= wall_depth and shade:  # a side face: darker, more so near the ground
                 c = (np.asarray(c, float) * (1 - shade * (1 - z / max(H - 1, 1)) - shade * 0.4)).clip(0, 255)
             vol[z, y, x] = (*np.asarray(c, np.uint8), 255)
     return vol
@@ -167,35 +210,59 @@ def match_top(top, side):
     return "down" if (dark * tall).sum() >= (dark[::-1] * tall).sum() else "up"
 
 
-def views_to_slices(sheet, top_nose="auto", side_nose="left", colours=24, shade=0.0, order=None, fill=False):
-    top, side, front, back = one_palette(
-        [strip_outline(v) for v in find_views(sheet, order)], colours)
+def views_to_slices(sheet, top_nose="auto", side_nose="left", colours=24, shade=0.0,
+                    order=None, fill=False, size=52, wall_depth=3):
+    raw_views = find_views(sheet, order)
+    top0, side0, front0, back0 = raw_views
+    L0, W0 = top0.shape[:2]
+    # Hojas generadas por IA vienen en ~1024px con "píxeles gordos" de ~10px reales:
+    # bajarlas a resolución pixel-art nativa (ej. L=52) ANTES de pelar el outline de 1px
+    # evita que queden 9px de borde negro metidos adentro del volumen.
+    if size and L0 > size:
+        L = size
+        W = max(8, round(W0 * L / L0))
+        H = max(8, round(side0.shape[0] * L / side0.shape[1]))
+        scaled = [fit(top0, W, L), fit(side0, L, H), fit(front0, W, H), fit(back0, W, H)]
+    else:
+        L, W = L0, W0
+        H = round(side0.shape[0] * L / side0.shape[1])
+        scaled = [top0, fit(side0, L, H), fit(front0, W, H), fit(back0, W, H)]
+
+    top, side, front, back = one_palette([strip_outline(v) for v in scaled], colours)
     if side_nose == "left":
         side = side[:, ::-1]                                         # now column = y, front at the end
     if top_nose == "auto":
         top_nose = match_top(top, side)
     if top_nose == "up":
         top = top[::-1]
-    L, W = top.shape[:2]
-    H = round(side.shape[0] * L / side.shape[1])                     # height in px at the top view's scale
-    return carve(top, fit(side, L, H), fit(front, W, H), fit(back, W, H), shade, fill)
+    return carve(top, side, front, back, shade, fill, wall_depth=wall_depth)
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("sheet")
     p.add_argument("out")
+    p.add_argument("--key", default="auto", help="chroma key del fondo: auto, #FF00FF, none")
+    p.add_argument("--size", type=int, default=52,
+                   help="largo máximo en px de arte (default 52; 0 = mantener tamaño crudo)")
     p.add_argument("--top-nose", choices=["auto", "up", "down"], default="auto")
     p.add_argument("--side-nose", choices=["left", "right"], default="left")
     p.add_argument("--colours", type=int, default=24)
-    p.add_argument("--shade", type=float, default=0.0, help="darken the sides, 0.25 is a good start")
+    p.add_argument("--shade", type=float, default=0.22, help="darken the sides, 0.22-0.25 works great")
+    p.add_argument("--wall-depth", type=int, default=3, help="grosor de pared lateral en px")
     p.add_argument("--order", help="posiciones top,side,front,back en orden de lectura, ej '3,2,0,1'")
     p.add_argument("--fill", action="store_true", help="dilatar máscaras 1px: rellena bandas en vistas inconsistentes")
+    p.add_argument("--meta", help="ruta opcional donde guardar JSON con {slices, slice_w, slice_h}")
     a = p.parse_args()
-    sheet = np.array(Image.open(a.sheet).convert("RGBA"))
-    vol = views_to_slices(sheet, a.top_nose, a.side_nose, a.colours, a.shade, a.order, a.fill)
+    sheet = key_background(Image.open(a.sheet), key=a.key)
+    vol = views_to_slices(sheet, a.top_nose, a.side_nose, a.colours, a.shade,
+                          a.order, a.fill, size=a.size, wall_depth=a.wall_depth)
+    Path(a.out).parent.mkdir(parents=True, exist_ok=True)
     Image.fromarray(np.concatenate(list(vol), axis=1)).save(a.out)
-    print(f"{len(vol)} slices of {vol.shape[2]} x {vol.shape[1]} px -> {a.out}")
+    meta = {"slices": int(len(vol)), "slice_w": int(vol.shape[2]), "slice_h": int(vol.shape[1])}
+    if a.meta:
+        Path(a.meta).write_text(json.dumps(meta, indent=2) + "\n")
+    print(f"{meta['slices']} slices of {meta['slice_w']} x {meta['slice_h']} px -> {a.out}")
 
 
 if __name__ == "__main__":

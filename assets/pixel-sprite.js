@@ -128,31 +128,127 @@ class SpriteStack {
   constructor(o) {
     this.sheet = o.sheet;
     this.slices = o.slices;
-    this.sliceW = o.sliceW;
-    this.sliceH = o.sliceH;
+    const imgW = o.sheet.naturalWidth || o.sheet.width;
+    const imgH = o.sheet.naturalHeight || o.sheet.height;
+    this.sliceW = o.sliceW || Math.floor(imgW / o.slices);
+    this.sliceH = o.sliceH || imgH;
     this.squash = o.squash != null ? o.squash : 0.75;
     this.spacing = o.spacing != null ? o.spacing : 1;
     this.scale = o.scale || 4;
+    this.outline = o.outline === undefined ? '#121218' : o.outline;
+    this._initBuffer(imgW, imgH);
+  }
+
+  _parseColor32(hex) {
+    if (!hex) return 0;
+    const s = hex.replace('#', '');
+    const u8 = new Uint8ClampedArray([
+      parseInt(s.slice(0, 2), 16),
+      parseInt(s.slice(2, 4), 16),
+      parseInt(s.slice(4, 6), 16),
+      255,
+    ]);
+    return new Uint32Array(u8.buffer)[0];
+  }
+
+  _initBuffer(imgW, imgH) {
+    const tmp = document.createElement('canvas');
+    tmp.width = imgW; tmp.height = imgH;
+    const tctx = tmp.getContext('2d', { willReadFrequently: true });
+    tctx.drawImage(this.sheet, 0, 0);
+    this._sheetW = imgW;
+    this._src32 = new Uint32Array(tctx.getImageData(0, 0, imgW, imgH).data.buffer);
+
+    const diag = Math.ceil(Math.hypot(this.sliceW, this.sliceH));
+    const liftMax = Math.ceil(this.slices * this.spacing);
+    const padBot = Math.ceil(diag * this.squash * 0.55) + 6;
+    this.bufW = diag + 8;
+    this.bufH = Math.ceil(diag * this.squash * 0.55) + liftMax + padBot + 4;
+    this.groundX = Math.floor(this.bufW / 2);
+    this.groundY = this.bufH - padBot;
+
+    this.canvas = document.createElement('canvas');
+    this.canvas.width = this.bufW;
+    this.canvas.height = this.bufH;
+    this._bctx = this.canvas.getContext('2d');
+    this._imgData = this._bctx.createImageData(this.bufW, this.bufH);
+    this._out32 = new Uint32Array(this._imgData.data.buffer);
+    this._mask = new Uint8Array(this.bufW * this.bufH);
+    this._outline32 = this._parseColor32(this.outline);
+    this._lastKey = null;
+  }
+
+  /* Rasteriza el stack en su buffer low-res (inverse-mapped nearest, cero pinholes,
+   * alpha binario + outline exterior 1px opcional). Devuelve this.canvas. */
+  renderCanvas(turn = 0) {
+    const qTurn = Math.round(turn * 512);
+    const key = `${qTurn}|${this.squash}|${this.spacing}|${this.outline}`;
+    if (key === this._lastKey) return this.canvas;
+    this._lastKey = key;
+
+    const bw = this.bufW, bh = this.bufH;
+    const out = this._out32, mask = this._mask, src = this._src32;
+    out.fill(0);
+    mask.fill(0);
+
+    const sw = this.sliceW, sh = this.sliceH, sheetW = this._sheetW;
+    const hw = sw * 0.5, hh = sh * 0.5;
+    const cos = Math.cos(-turn), sin = Math.sin(-turn);
+    const ac = Math.abs(cos), as = Math.abs(sin);
+    const rX = Math.ceil(ac * hw + as * hh) + 1;
+    const rY = Math.ceil((as * hw + ac * hh) * this.squash) + 1;
+    const invSq = 1 / this.squash;
+    const gx = this.groundX, gy = this.groundY;
+
+    for (let z = 0; z < this.slices; z++) {
+      const cy = gy - Math.round(z * this.spacing);
+      const y0 = Math.max(1, cy - rY), y1 = Math.min(bh - 2, cy + rY);
+      const x0 = Math.max(1, gx - rX), x1 = Math.min(bw - 2, gx + rX);
+      const zOff = z * sw;
+      for (let py = y0; py <= y1; py++) {
+        const dy = (py - cy) * invSq;
+        const rowOff = py * bw;
+        for (let px = x0; px <= x1; px++) {
+          const dx = px - gx;
+          const sx = Math.floor(dx * cos - dy * sin + hw);
+          const sy = Math.floor(dx * sin + dy * cos + hh);
+          if (sx >= 0 && sx < sw && sy >= 0 && sy < sh) {
+            const c = src[sy * sheetW + zOff + sx];
+            if ((c >>> 24) >= 128) {
+              out[rowOff + px] = c | 0xff000000;
+              mask[rowOff + px] = 1;
+            }
+          }
+        }
+      }
+    }
+
+    if (this._outline32) {
+      const oc = this._outline32;
+      for (let y = 1; y < bh - 1; y++) {
+        const r = y * bw;
+        for (let x = 1; x < bw - 1; x++) {
+          const i = r + x;
+          if (!mask[i] && (mask[i - 1] | mask[i + 1] | mask[i - bw] | mask[i + bw])) {
+            out[i] = oc;
+          }
+        }
+      }
+    }
+
+    this._bctx.putImageData(this._imgData, 0, 0);
+    return this.canvas;
   }
 
   /* x,y = punto donde el objeto toca el suelo (px de arte). turn en radianes. */
   draw(ctx, x, y, opts = {}) {
-    const turn = opts.turn || 0;
+    const cv = this.renderCanvas(opts.turn || 0);
     const S = this.scale;
     ctx.save();
     ctx.imageSmoothingEnabled = false;
-    ctx.scale(S, S);
-    ctx.translate(Math.round(x), Math.round(y));
-    for (let z = 0; z < this.slices; z++) {
-      ctx.save();
-      ctx.translate(0, -Math.round(z * this.spacing));
-      ctx.scale(1, this.squash);
-      ctx.rotate(turn);
-      ctx.drawImage(this.sheet, z * this.sliceW, 0, this.sliceW, this.sliceH,
-                    -Math.floor(this.sliceW / 2), -Math.floor(this.sliceH / 2),
-                    this.sliceW, this.sliceH);
-      ctx.restore();
-    }
+    const dx = Math.round((x - this.groundX) * S);
+    const dy = Math.round((y - this.groundY) * S);
+    ctx.drawImage(cv, 0, 0, this.bufW, this.bufH, dx, dy, this.bufW * S, this.bufH * S);
     ctx.restore();
   }
 }
