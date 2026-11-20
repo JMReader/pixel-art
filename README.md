@@ -8,6 +8,24 @@ Skill de agente (Devin CLI / cualquier agente que lea `SKILL.md`) que genera
 - Procesamiento: chroma-key, paleta unificada, alpha binario, grilla fija
 - Runtime JS incluido: `PixelSprite` (animación) + `SpriteStack` (rotación)
 
+## Demos en vivo (todo hecho con este repo)
+
+| Demo | Qué muestra | Link |
+|---|---|---|
+| 🦔 La Taleñita | Erizo animado caminando por valle→quebrada con historia interactiva | [talenita-site.vercel.app](https://talenita-site.vercel.app) |
+| 🎏 Koi loader | Dos koi nadando en círculo — loader listo para cualquier app | [koi-loader-site.vercel.app](https://koi-loader-site.vercel.app) |
+| 🌊 Demo day | Océano ASCII + kois que saltan la pantalla entre slides | [manija.vercel.app](https://manija.vercel.app) |
+
+Sprites reales generados por el pipeline:
+
+| Erizo (4×2, idle/walk/wave) | Koi (8 frames, swim/leap) |
+|---|---|
+| ![](docs/img/erizo-sheet.png) | ![](docs/img/koi-sheet.png) |
+
+| Fondo procedural | Zorro samurái (sheet) |
+|---|---|
+| ![](docs/img/pano-valle.png) | ![](docs/img/zorro-sheet.png) |
+
 ## Instalación
 
 Copiar esta carpeta como skill:
